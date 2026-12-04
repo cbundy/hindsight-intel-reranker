@@ -24,11 +24,17 @@ virtual function of the GPU. Scores matched the PyTorch model: the top 40 of
 
 ## Status
 
-New. The server and its tests run on CPU in CI. **The published image has not
-yet been run on a GPU**: the measurements above come from the same code path
-(ONNX Runtime's OpenVINO provider) in a different image. Treat the first GPU
-start as a test, and set `RERANKER_DEVICE=GPU` so a problem stops the container
-instead of quietly using the CPU.
+**Not ready for use.** On its first real deployment (an SR-IOV virtual function
+of an Iris Xe on the `xe` kernel driver, 2026-12-04) the image reranked 300
+candidates in about 2 s, as measured above, but after about a minute of
+back-to-back requests GPU inference failed: requests slowed, then every one
+returned an OpenVINO error, while `/health` stayed green. Both times the
+Kubernetes node it ran on was disturbed for several minutes (system pods
+restarted). The cause is not known yet; the image's OpenVINO is older than the
+one the measurements above were made with.
+
+Known gap: the server does not notice a broken GPU. It should fail `/health`
+or exit after an inference error.
 
 ## Run it
 
