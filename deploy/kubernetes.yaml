@@ -1,0 +1,70 @@
+# Example: the reranker next to Hindsight, on whichever node has a free Intel GPU.
+#
+# Needs the Intel GPU device plugin
+# (https://github.com/intel/intel-device-plugins-for-kubernetes). The GPU resource
+# request is what places the pod on a GPU node; no node is named here. The resource
+# is gpu.intel.com/xe for a card on the xe kernel driver and gpu.intel.com/i915 for
+# one on i915.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: reranker
+  namespace: hindsight
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate # one GPU client at a time
+  selector:
+    matchLabels: { app: reranker }
+  template:
+    metadata:
+      labels: { app: reranker }
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false # a Service named "reranker" would otherwise set RERANKER_PORT=tcp://...
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: reranker
+          image: ghcr.io/cbundy/hindsight-intel-reranker:0.1.0
+          env:
+            - { name: RERANKER_DEVICE, value: GPU } # fail at start instead of silently using the CPU
+          ports:
+            - { name: http, containerPort: 8080 }
+          # The server listens only after the model is loaded and the GPU graphs are compiled.
+          startupProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 30
+            failureThreshold: 3
+          resources:
+            requests: { cpu: 50m, memory: 1Gi }
+            limits: { cpu: "2", memory: 2Gi, gpu.intel.com/xe: 1 }
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: cache, mountPath: /cache }
+      volumes:
+        # Compiled GPU graphs; kept across container restarts, rebuilt in seconds if lost.
+        - name: cache
+          emptyDir: { sizeLimit: 1Gi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: reranker
+  namespace: hindsight
+spec:
+  selector: { app: reranker }
+  ports:
+    - { name: http, port: 8080, targetPort: http }

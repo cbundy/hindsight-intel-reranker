@@ -1,0 +1,14 @@
+services:
+  reranker:
+    image: ghcr.io/cbundy/hindsight-intel-reranker:latest
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    devices:
+      - /dev/dri:/dev/dri
+    # The container runs as uid 1000 and needs the group that owns the render node:
+    #   stat -c %g /dev/dri/renderD128
+    group_add:
+      - "${RENDER_GID:-993}"
+    environment:
+      RERANKER_DEVICE: GPU # fail at start instead of silently using the CPU
