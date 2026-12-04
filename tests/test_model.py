@@ -23,7 +23,7 @@ def reranker(request, tmp_path_factory):
     if request.param == "cpu":
         settings.device = "CPU"
     else:
-        # The GPU code path (OpenVINO provider, fixed shapes) on OpenVINO's CPU device,
+        # The GPU code path (one compiled graph per fixed shape) on OpenVINO's CPU device,
         # so it is tested on machines without an Intel GPU. FP32: the CPU device has no FP16.
         settings.device, settings.openvino_device, settings.precision = "GPU", "CPU", "FP32"
         settings.buckets, settings.batch_size = (64, 128), 4
@@ -52,3 +52,15 @@ def test_long_document_is_truncated_not_rejected(reranker):
 
 def test_empty(reranker):
     assert reranker.score(QUERY, []) == []
+
+
+def test_slow_gpu_pass_is_a_fault(reranker):
+    if reranker.device != "GPU":
+        pytest.skip("only the GPU path has the watchdog")
+    reranker.settings.batch_timeout = 1e-9
+    try:
+        with pytest.raises(Exception, match="forward pass took"):
+            reranker.score(QUERY, DOCS)
+        assert reranker.broken
+    finally:
+        reranker.settings.batch_timeout, reranker.broken = 10.0, False

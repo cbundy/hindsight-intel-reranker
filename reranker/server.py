@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import __version__
@@ -124,7 +126,10 @@ def make_handler(reranker: Reranker):
         def do_GET(self):
             path = self.path.split("?", 1)[0]
             if path == "/health":
-                self._send(200, {"status": "ok", "device": reranker.device})
+                if reranker.broken:
+                    self._send(503, {"status": "gpu fault", "device": reranker.device})
+                else:
+                    self._send(200, {"status": "ok", "device": reranker.device})
             elif path == "/info":
                 self._send(200, info)
             elif path == "/metrics":
@@ -152,6 +157,9 @@ def make_handler(reranker: Reranker):
             except Exception as exc:  # the model failed; say so instead of dropping the connection
                 log.exception("rerank failed")
                 self._send(500, {"error": repr(exc)})
+                if reranker.broken and settings.exit_on_fault:
+                    log.error("GPU fault: exiting so the container is restarted")
+                    threading.Timer(0.5, os._exit, [70]).start()
 
     return Handler
 

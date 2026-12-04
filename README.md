@@ -30,11 +30,14 @@ candidates in about 2 s, as measured above, but after about a minute of
 back-to-back requests GPU inference failed: requests slowed, then every one
 returned an OpenVINO error, while `/health` stayed green. Both times the
 Kubernetes node it ran on was disturbed for several minutes (system pods
-restarted). The cause is not known yet; the image's OpenVINO is older than the
-one the measurements above were made with.
+restarted). The cause is not known yet.
 
-Known gap: the server does not notice a broken GPU. It should fail `/health`
-or exit after an inference error.
+That image ran ONNX Runtime 1.24.1's OpenVINO provider, which bundles OpenVINO
+2025.4.1; the measurements above were made with OpenVINO 2026.5. Since then
+the server uses the OpenVINO 2026.5 runtime directly, and it treats a failed or
+very slow GPU inference as fatal: `/health` turns 503 and the process exits,
+so the container is restarted. Whether the fault is gone has not been tested
+yet.
 
 ## Run it
 
@@ -90,7 +93,7 @@ Hindsight.
 | `POST /rerank` | TEI. `{"query", "texts", "raw_scores"?, "return_text"?}` gives `[{"index", "score"}]`, best first. `raw_scores: true` returns logits. |
 | `POST /v1/rerank`, `/v2/rerank` | Cohere. `{"query", "documents", "top_n"?, "return_documents"?}` gives `{"results": [{"index", "relevance_score"}]}`. |
 | `GET /info` | Model id and revision, maximum input length, device. |
-| `GET /health` | 200 once the model is loaded and the GPU graphs are compiled. |
+| `GET /health` | 200 once the model is loaded and the GPU graphs are compiled; 503 after a GPU fault. |
 | `GET /metrics` | Prometheus counters: requests, pairs, tokens, seconds, errors, and `reranker_gpu`. |
 
 There is no authentication. Keep it on a private network.
@@ -104,7 +107,9 @@ There is no authentication. Keep it on a private network.
 | `RERANKER_BATCH_SIZE` | `16` | Pairs per forward pass. |
 | `RERANKER_PRECISION` | `FP16` | GPU inference precision, `FP16` or `FP32`. |
 | `RERANKER_OPENVINO_DEVICE` | `GPU` | OpenVINO device name, for example `GPU.1` on a machine with two GPUs. |
-| `RERANKER_CPU_THREADS` | `0` | Threads on CPU; 0 lets ONNX Runtime choose. |
+| `RERANKER_CPU_THREADS` | `0` | Threads on CPU; 0 lets OpenVINO choose. |
+| `RERANKER_BATCH_TIMEOUT` | `10` | Seconds. A GPU forward pass slower than this is a GPU fault; 0 disables the check. |
+| `RERANKER_EXIT_ON_FAULT` | `true` | Exit after a GPU fault so the container is restarted. |
 | `RERANKER_CACHE_DIR` | `/cache` | Compiled GPU graphs. Keep it on a volume to make restarts faster. |
 | `RERANKER_MAX_TEXTS` | `1024` | Most texts in one request (HTTP 413 above). |
 | `RERANKER_PORT`, `RERANKER_HOST` | `8080`, `0.0.0.0` | |
@@ -112,15 +117,19 @@ There is no authentication. Keep it on a private network.
 
 ## How it works
 
-- The model is the ONNX file its authors publish, run by ONNX Runtime with the
-  OpenVINO execution provider. No conversion step, so the weights are the ones
-  Hindsight ships.
+- The model is the ONNX file its authors publish, read directly by the
+  OpenVINO runtime. No conversion step, so the weights are the ones Hindsight
+  ships.
 - Pairs are tokenized with the model's own `tokenizer.json`, sorted by length
   and scored 16 at a time, so short pairs are not padded to the longest one.
 - OpenVINO compiles a GPU graph per input shape, which takes seconds. The
   server only ever uses `batch size x bucket` shapes and compiles all of them
   at startup, one after another, before it listens.
 - One inference at a time. Concurrent requests queue.
+- A GPU inference that fails, or one forward pass that takes longer than
+  `RERANKER_BATCH_TIMEOUT`, is a GPU fault: the request gets HTTP 500, `/health`
+  returns 503 and the process exits. A broken GPU context does not recover
+  inside the process.
 
 GPU memory: about 0.9 GB for the default shapes on an Iris Xe. On an
 integrated GPU that is system RAM, and a container's memory limit does not
@@ -144,7 +153,7 @@ RERANKER_MODEL_DIR=$PWD/models .venv/bin/python -m reranker
 python scripts/bench.py http://localhost:8080 pairs.json
 ```
 
-The model tests run the GPU code path (OpenVINO provider, fixed shapes) on
+The model tests run the GPU code path (one compiled graph per fixed shape) on
 OpenVINO's CPU device, so they need no GPU.
 
 ## License

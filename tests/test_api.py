@@ -16,6 +16,7 @@ class FakeReranker:
     """Scores a text by how many times it contains the query."""
 
     device = "CPU"
+    broken = False
 
     def __init__(self):
         self.settings = Settings(max_texts=4)
@@ -92,3 +93,15 @@ def test_metrics(url):
 
 def test_sigmoid_is_stable():
     assert sigmoid(0) == 0.5 and sigmoid(-800) == 0.0 and sigmoid(800) == 1.0
+
+
+def test_health_fails_after_a_gpu_fault():
+    fake = FakeReranker()
+    fake.settings.exit_on_fault = False
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(fake))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    assert call(base, "/health")[0] == 200
+    fake.broken = True
+    assert call(base, "/health") == (503, {"status": "gpu fault", "device": "CPU"})
+    server.shutdown()

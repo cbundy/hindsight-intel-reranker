@@ -1,7 +1,6 @@
 """Model loading, batching and scoring.
 
-The model runs in ONNX Runtime: through the OpenVINO execution provider on an Intel
-GPU, or the plain CPU provider. The GPU only gets a fixed set of input shapes
+The model's ONNX file runs in the OpenVINO runtime, on an Intel GPU or on CPU. The GPU only gets a fixed set of input shapes
 (``batch_size`` rows, sequence length from ``buckets``), because OpenVINO compiles one
 graph per shape and compiling is slow; each shape is compiled once, at startup.
 """
@@ -37,7 +36,9 @@ class Settings:
     openvino_device: str = "GPU"  # OpenVINO device name, e.g. GPU.1 for a second GPU
     batch_size: int = 16
     buckets: tuple[int, ...] = (64, 96, 128, 192, 256, 384, 512, 768, 1024)
-    cpu_threads: int = 0  # 0 = let ONNX Runtime decide
+    cpu_threads: int = 0  # 0 = let OpenVINO decide
+    batch_timeout: float = 10.0  # a GPU forward pass slower than this counts as a GPU fault; 0 disables
+    exit_on_fault: bool = True  # leave the process after a GPU fault, so it is restarted
     cache_dir: str = "/cache"
     max_texts: int = 1024
     host: str = "0.0.0.0"
@@ -57,11 +58,15 @@ class Settings:
             batch_size=int(_env("BATCH_SIZE", str(d.batch_size))),
             buckets=buckets,
             cpu_threads=int(_env("CPU_THREADS", str(d.cpu_threads))),
+            batch_timeout=float(_env("BATCH_TIMEOUT", str(d.batch_timeout))),
+            exit_on_fault=_env("EXIT_ON_FAULT", "true").lower() in ("1", "true", "yes"),
             cache_dir=_env("CACHE_DIR", d.cache_dir),
             max_texts=int(_env("MAX_TEXTS", str(d.max_texts))),
             host=_env("HOST", d.host),
             port=int(_env("PORT", str(d.port))),
         )
+        if s.precision not in ("FP16", "FP32"):
+            raise ValueError(f"RERANKER_PRECISION must be FP16 or FP32, not {s.precision!r}")
         if s.device not in ("AUTO", "GPU", "CPU"):
             raise ValueError(f"RERANKER_DEVICE must be AUTO, GPU or CPU, not {s.device!r}")
         if s.batch_size < 1 or not s.buckets or s.buckets[0] < 8:
@@ -120,83 +125,95 @@ class Stats:
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
 
+class GpuFault(RuntimeError):
+    """The GPU stopped working. Nothing in this process can be trusted to fix it."""
+
+
 class Reranker:
     """Scores (query, document) pairs. One inference at a time."""
 
     def __init__(self, settings: Settings):
-        import onnxruntime as ort
+        import openvino as ov
         from tokenizers import Tokenizer
 
         self.settings = settings
         self.stats = Stats()
+        self.broken = False  # set when the GPU faults; /health then fails and the server exits
         self._lock = threading.Lock()
         root = fetch_model(settings.model_id, settings.model_revision, settings.model_dir)
         self._tokenizer = Tokenizer.from_file(str(root / "tokenizer.json"))
         # A pair that is too long loses the end of its document, never the query.
         self._tokenizer.enable_truncation(max_length=settings.max_tokens, strategy="only_second")
         self._tokenizer.no_padding()
-        model_path = str(root / "onnx/model.onnx")
+
+        self._core = ov.Core()
+        if settings.cache_dir:
+            os.makedirs(settings.cache_dir, exist_ok=True)
+            self._core.set_property({"CACHE_DIR": settings.cache_dir})
+        self._model = self._core.read_model(str(root / "onnx/model.onnx"))
+        self._inputs = [i.get_any_name() for i in self._model.inputs]
+        self._compiled: dict = {}  # (rows, seq) on the GPU, None for the one dynamic CPU graph
+        log.info("openvino %s; devices %s", ov.__version__, self._core.available_devices)
 
         self.device = "CPU"
-        self._session = None
         if settings.device in ("AUTO", "GPU"):
             try:
-                self._session = self._gpu_session(ort, model_path)
+                if settings.openvino_device.split(".")[0] not in self._core.available_devices:
+                    raise RuntimeError(f"OpenVINO sees no {settings.openvino_device} device")
                 self.device = "GPU"
                 self._warm_up()
             except Exception as exc:
                 if settings.device == "GPU":
                     raise RuntimeError(f"RERANKER_DEVICE=GPU but the Intel GPU could not be used: {exc}") from exc
                 log.warning("no usable Intel GPU (%s); falling back to CPU", exc)
-                self._session = None
+                self._compiled.clear()
                 self.device = "CPU"
-        if self._session is None:
-            self._session = self._cpu_session(ort, model_path)
-        self._inputs = {i.name for i in self._session.get_inputs()}
+        if self.device == "CPU":
+            self._graph(None)
         log.info("ready: model %s@%s on %s", settings.model_id, settings.model_revision[:12], self.device)
 
-    def _options(self, ort):
-        so = ort.SessionOptions()
-        if self.settings.cpu_threads:
-            so.intra_op_num_threads = self.settings.cpu_threads
-        so.inter_op_num_threads = 1
-        # Idle worker threads otherwise spin between ops and burn a CPU quota.
-        so.add_session_config_entry("session.intra_op.allow_spinning", "0")
-        return so
-
-    def _cpu_session(self, ort, model_path):
-        return ort.InferenceSession(model_path, sess_options=self._options(ort), providers=["CPUExecutionProvider"])
-
-    def _gpu_session(self, ort, model_path):
-        if "OpenVINOExecutionProvider" not in ort.get_available_providers():
-            raise RuntimeError("this onnxruntime build has no OpenVINO execution provider")
-        opts = {"device_type": self.settings.openvino_device, "precision": self.settings.precision}
-        if self.settings.cache_dir:
-            os.makedirs(self.settings.cache_dir, exist_ok=True)
-            opts["cache_dir"] = self.settings.cache_dir
-        session = ort.InferenceSession(
-            model_path, sess_options=self._options(ort), providers=[("OpenVINOExecutionProvider", opts)]
-        )
-        if "OpenVINOExecutionProvider" not in session.get_providers():
-            raise RuntimeError(f"OpenVINO provider not active (got {session.get_providers()})")
-        return session
+    def _graph(self, shape: tuple[int, int] | None):
+        """The compiled graph and its infer request for one input shape, compiled on first use."""
+        if shape not in self._compiled:
+            started = time.perf_counter()
+            if shape is None:
+                config = {"PERFORMANCE_HINT": "LATENCY"}
+                if self.settings.cpu_threads:
+                    config["INFERENCE_NUM_THREADS"] = self.settings.cpu_threads
+                compiled = self._core.compile_model(self._model, "CPU", config)
+            else:
+                model = self._model.clone()
+                model.reshape({name: list(shape) for name in self._inputs})
+                config = {
+                    "PERFORMANCE_HINT": "LATENCY",
+                    "INFERENCE_PRECISION_HINT": {"FP16": "f16", "FP32": "f32"}[self.settings.precision],
+                }
+                compiled = self._core.compile_model(model, self.settings.openvino_device, config)
+                log.info("compiled GPU shape %s in %.1fs", shape, time.perf_counter() - started)
+            self._compiled[shape] = (compiled, compiled.create_infer_request())
+        return self._compiled[shape]
 
     def _warm_up(self) -> None:
         """Compile every GPU shape now, one after another, instead of during a request."""
-        self._inputs = {i.name for i in self._session.get_inputs()}
         for seq in self.settings.buckets:
-            started = time.perf_counter()
             ones = np.ones((self.settings.batch_size, seq), dtype=np.int64)
             out = self._run(ones, ones)
             if not np.all(np.isfinite(out)):
                 raise RuntimeError(f"model returned non-finite scores for shape {ones.shape}")
-            log.info("compiled GPU shape %s in %.1fs", ones.shape, time.perf_counter() - started)
 
     def _run(self, ids: np.ndarray, mask: np.ndarray) -> np.ndarray:
+        compiled, request = self._graph(ids.shape if self.device == "GPU" else None)
         feed = {"input_ids": ids, "attention_mask": mask}
         if "token_type_ids" in self._inputs:
             feed["token_type_ids"] = np.zeros_like(ids)
-        out = self._session.run(None, {k: v for k, v in feed.items() if k in self._inputs})[0]
+        started = time.perf_counter()
+        out = request.infer({k: v for k, v in feed.items() if k in self._inputs})[compiled.output(0)]
+        took = time.perf_counter() - started
+        limit = self.settings.batch_timeout
+        if self.device == "GPU" and limit and took > limit:
+            # Seen before a GPU context died: passes that normally take a fraction of a
+            # second suddenly took many seconds, then every one failed.
+            raise GpuFault(f"one forward pass took {took:.1f}s (limit {limit:.0f}s, RERANKER_BATCH_TIMEOUT)")
         out = np.asarray(out, dtype=np.float64).reshape(ids.shape[0], -1)
         if out.shape[1] == 1:
             return out[:, 0]
@@ -230,6 +247,10 @@ class Reranker:
         except Exception:
             with self.stats.lock:
                 self.stats.errors += 1
+            if self.device == "GPU":
+                # A failed GPU inference does not heal: the context is gone, and a process
+                # that keeps holding it has taken its whole node down with it.
+                self.broken = True
             raise
         elapsed = time.perf_counter() - started
         with self.stats.lock:
