@@ -13,7 +13,6 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 ENV RERANKER_MODEL_DIR=/models \
-    RERANKER_CACHE_DIR=/cache \
     PYTHONUNBUFFERED=1
 
 COPY reranker ./reranker
@@ -24,7 +23,7 @@ ARG MODEL_ID=hindsight-ai/hs-rerank-1
 ARG MODEL_REVISION=6bc7caf42bfcd5873ed76309cd0785cb1f550f51
 ENV RERANKER_MODEL_ID=${MODEL_ID} \
     RERANKER_MODEL_REVISION=${MODEL_REVISION}
-RUN python -m reranker.fetch && mkdir -p /cache && chown 1000:1000 /cache
+RUN python -m reranker.fetch
 
 USER 1000:1000
 EXPOSE 8080

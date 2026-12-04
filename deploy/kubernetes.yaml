@@ -52,12 +52,6 @@ spec:
           securityContext:
             allowPrivilegeEscalation: false
             capabilities: { drop: [ALL] }
-          volumeMounts:
-            - { name: cache, mountPath: /cache }
-      volumes:
-        # Compiled GPU graphs; kept across container restarts, rebuilt in seconds if lost.
-        - name: cache
-          emptyDir: { sizeLimit: 1Gi }
 ---
 apiVersion: v1
 kind: Service

@@ -103,14 +103,14 @@ There is no authentication. Keep it on a private network.
 | Variable | Default | |
 |---|---|---|
 | `RERANKER_DEVICE` | `AUTO` | `GPU`: fail at start without a usable Intel GPU. `CPU`: never use one. `AUTO`: use it if it works, else CPU with a warning. |
-| `RERANKER_BUCKETS` | `64,96,128,192,256,384,512,768,1024` | Sequence lengths the GPU graphs are compiled for. The largest is the token limit for a query and document together; longer documents are cut at the end. |
+| `RERANKER_BUCKETS` | `96,160,256,512,1024` | Sequence lengths the GPU graphs are compiled for. The largest is the token limit for a query and document together; longer documents are cut at the end. Each one costs about 240 MB of GPU memory and 2 s at startup. |
 | `RERANKER_BATCH_SIZE` | `16` | Pairs per forward pass. |
 | `RERANKER_PRECISION` | `FP16` | GPU inference precision, `FP16` or `FP32`. |
 | `RERANKER_OPENVINO_DEVICE` | `GPU` | OpenVINO device name, for example `GPU.1` on a machine with two GPUs. |
 | `RERANKER_CPU_THREADS` | `0` | Threads on CPU; 0 lets OpenVINO choose. |
 | `RERANKER_BATCH_TIMEOUT` | `10` | Seconds. A GPU forward pass slower than this is a GPU fault; 0 disables the check. |
 | `RERANKER_EXIT_ON_FAULT` | `true` | Exit after a GPU fault so the container is restarted. |
-| `RERANKER_CACHE_DIR` | `/cache` | Compiled GPU graphs. Keep it on a volume to make restarts faster. |
+| `RERANKER_CACHE_DIR` | unset | OpenVINO model cache for the compiled GPU graphs. Off by default: it takes over 100 MB of disk per graph and saves little of the startup time. |
 | `RERANKER_MAX_TEXTS` | `1024` | Most texts in one request (HTTP 413 above). |
 | `RERANKER_PORT`, `RERANKER_HOST` | `8080`, `0.0.0.0` | |
 | `RERANKER_MODEL_DIR` | `/models` | Where `onnx/model.onnx` and `tokenizer.json` are. Missing files are downloaded from `RERANKER_MODEL_ID` at `RERANKER_MODEL_REVISION`. |
@@ -131,7 +131,8 @@ There is no authentication. Keep it on a private network.
   returns 503 and the process exits. A broken GPU context does not recover
   inside the process.
 
-GPU memory: about 0.9 GB for the default shapes on an Iris Xe. On an
+GPU memory: about 1.2 GB for the default shapes on an Iris Xe (estimated from
+2.2 GB measured with nine shapes). On an
 integrated GPU that is system RAM, and a container's memory limit does not
 count it. Larger buckets or batches cost more.
 

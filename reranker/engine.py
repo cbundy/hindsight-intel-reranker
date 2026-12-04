@@ -35,11 +35,13 @@ class Settings:
     precision: str = "FP16"  # GPU inference precision: FP16 or FP32
     openvino_device: str = "GPU"  # OpenVINO device name, e.g. GPU.1 for a second GPU
     batch_size: int = 16
-    buckets: tuple[int, ...] = (64, 96, 128, 192, 256, 384, 512, 768, 1024)
+    # Each bucket is one compiled GPU graph holding its own copy of the weights
+    # (about 240 MB of GPU memory for hs-rerank-1), so there are few of them.
+    buckets: tuple[int, ...] = (96, 160, 256, 512, 1024)
     cpu_threads: int = 0  # 0 = let OpenVINO decide
     batch_timeout: float = 10.0  # a GPU forward pass slower than this counts as a GPU fault; 0 disables
     exit_on_fault: bool = True  # leave the process after a GPU fault, so it is restarted
-    cache_dir: str = "/cache"
+    cache_dir: str = ""  # OpenVINO model cache; off by default (over 100 MB per GPU graph)
     max_texts: int = 1024
     host: str = "0.0.0.0"
     port: int = 8080
