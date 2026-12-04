@@ -15,29 +15,27 @@ variables and no change to the Hindsight image.
 
 | 300 real candidates, i5-12600H (Iris Xe, 80 EU) | Time |
 |---|---|
-| hs-rerank-1 on the integrated GPU, FP16 | 2.2 s |
+| hs-rerank-1 on the integrated GPU, FP16 | 1.8 s |
 | hs-rerank-1 on the same machine's CPU, ONNX Runtime, 4 threads | 18.7 s |
 
-Measured with the prototype of this server, in a Kubernetes pod on an SR-IOV
-virtual function of the GPU. Scores matched the PyTorch model: the top 40 of
-300 were the same documents in the same order.
+Measured in a Kubernetes pod on an SR-IOV virtual function of the GPU; the CPU
+figure is from a prototype of this server. The prototype's scores matched the
+PyTorch model: the top 40 of 300 were the same documents in the same order.
 
 ## Status
 
-**Not ready for use.** On its first real deployment (an SR-IOV virtual function
-of an Iris Xe on the `xe` kernel driver, 2026-12-04) the image reranked 300
-candidates in about 2 s, as measured above, but after about a minute of
-back-to-back requests GPU inference failed: requests slowed, then every one
-returned an OpenVINO error, while `/health` stayed green. Both times the
-Kubernetes node it ran on was disturbed for several minutes (system pods
-restarted). The cause is not known yet.
+Early. Running in one homelab since 2026-12-04 on an SR-IOV virtual function of
+an Iris Xe (`xe` kernel driver), where it reranks 300 candidates for Hindsight
+in about 1.9 s and passed 100 back-to-back requests of 300 (193 s of continuous
+GPU load) without a fault.
 
-That image ran ONNX Runtime 1.24.1's OpenVINO provider, which bundles OpenVINO
-2025.4.1; the measurements above were made with OpenVINO 2026.5. Since then
-the server uses the OpenVINO 2026.5 runtime directly, and it treats a failed or
-very slow GPU inference as fatal: `/health` turns 503 and the process exits,
-so the container is restarted. Whether the fault is gone has not been tested
-yet.
+The OpenVINO version matters. An earlier image used ONNX Runtime 1.24.1's
+OpenVINO provider, which bundles OpenVINO 2025.4.1: on the same GPU its
+inference failed after about a minute of continuous load, and the Kubernetes
+node was disturbed for several minutes each time. This image uses the OpenVINO
+2026.5 runtime directly. It also treats a failed or very slow GPU inference as
+fatal: `/health` turns 503 and the process exits, so the container is
+restarted.
 
 ## Run it
 
@@ -131,8 +129,7 @@ There is no authentication. Keep it on a private network.
   returns 503 and the process exits. A broken GPU context does not recover
   inside the process.
 
-GPU memory: about 1.2 GB for the default shapes on an Iris Xe (estimated from
-2.2 GB measured with nine shapes). On an
+GPU memory: 1.23 GB for the default shapes on an Iris Xe. On an
 integrated GPU that is system RAM, and a container's memory limit does not
 count it. Larger buckets or batches cost more.
 
