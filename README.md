@@ -15,19 +15,19 @@ variables and no change to the Hindsight image.
 
 | 300 real candidates, i5-12600H (Iris Xe, 80 EU) | Time |
 |---|---|
-| hs-rerank-1 on the integrated GPU, FP16 | 1.8 s |
+| hs-rerank-1 on the integrated GPU, FP16 | 1.3-1.5 s |
 | hs-rerank-1 on the same machine's CPU, ONNX Runtime, 4 threads | 18.7 s |
+| Hindsight's built-in reranker on that CPU (MiniLM / hs-rerank-1) | 27 s / about 45 s |
 
-Measured in a Kubernetes pod on an SR-IOV virtual function of the GPU; the CPU
-figure is from a prototype of this server. The prototype's scores matched the
-PyTorch model: the top 40 of 300 were the same documents in the same order.
+Measured in Kubernetes pods on an SR-IOV virtual function of the GPU. Scores
+match the PyTorch model: the top 40 of 300 are the same documents. Details in
+[Performance](#performance) below.
 
 ## Status
 
 Early. Running in one homelab since 2026-12-04 on an SR-IOV virtual function of
-an Iris Xe (`xe` kernel driver), where it reranks 300 candidates for Hindsight
-in about 1.9 s and passed 100 back-to-back requests of 300 (193 s of continuous
-GPU load) without a fault.
+an Iris Xe (`xe` kernel driver). Soaked for about three minutes of continuous
+GPU load at a time without a fault; not for longer.
 
 The OpenVINO version matters. An earlier image used ONNX Runtime 1.24.1's
 OpenVINO provider, which bundles OpenVINO 2025.4.1: on the same GPU its
@@ -101,7 +101,10 @@ There is no authentication. Keep it on a private network.
 | Variable | Default | |
 |---|---|---|
 | `RERANKER_DEVICE` | `AUTO` | `GPU`: fail at start without a usable Intel GPU. `CPU`: never use one. `AUTO`: use it if it works, else CPU with a warning. |
-| `RERANKER_BUCKETS` | `96,160,256,512,1024` | Sequence lengths the GPU graphs are compiled for. The largest is the token limit for a query and document together; longer documents are cut at the end. Each one costs about 240 MB of GPU memory and 2 s at startup. |
+| `RERANKER_GPU_SHAPES` | `dynamic` | `dynamic`: one GPU graph for any input size. `static`: one graph per length in `RERANKER_BUCKETS`. See [Performance](#performance). |
+| `RERANKER_LENGTH_STEP` | `32` | `dynamic`: each pass is padded to a multiple of this many tokens. Smaller is a little faster and lets container RAM grow with the number of distinct lengths seen. |
+| `RERANKER_MAX_TOKENS` | `1024` | `dynamic`: token limit for a query and document together; longer documents are cut at the end. |
+| `RERANKER_BUCKETS` | `96,160,256,512,1024` | `static`: the sequence lengths to compile for. The largest is the token limit. Each costs about 240 MB of GPU memory and 2 s at startup. |
 | `RERANKER_BATCH_SIZE` | `16` | Pairs per forward pass. |
 | `RERANKER_PRECISION` | `FP16` | GPU inference precision, `FP16` or `FP32`. |
 | `RERANKER_OPENVINO_DEVICE` | `GPU` | OpenVINO device name, for example `GPU.1` on a machine with two GPUs. |
@@ -120,18 +123,35 @@ There is no authentication. Keep it on a private network.
   ships.
 - Pairs are tokenized with the model's own `tokenizer.json`, sorted by length
   and scored 16 at a time, so short pairs are not padded to the longest one.
-- OpenVINO compiles a GPU graph per input shape, which takes seconds. The
-  server only ever uses `batch size x bucket` shapes and compiles all of them
-  at startup, one after another, before it listens.
+- On the GPU the model is compiled once, for any batch of up to 16 pairs and
+  any length up to the token limit. Each pass is padded to the next multiple
+  of 32 tokens, so the GPU only ever sees 32 different lengths. Compiling
+  takes about 5 s and happens before the server listens.
 - One inference at a time. Concurrent requests queue.
 - A GPU inference that fails, or one forward pass that takes longer than
   `RERANKER_BATCH_TIMEOUT`, is a GPU fault: the request gets HTTP 500, `/health`
   returns 503 and the process exits. A broken GPU context does not recover
   inside the process.
 
-GPU memory: 1.23 GB for the default shapes on an Iris Xe. On an
-integrated GPU that is system RAM, and a container's memory limit does not
-count it. Larger buckets or batches cost more.
+GPU memory: about 0.7 to 0.8 GB on an Iris Xe. On an integrated GPU that is
+system RAM, and a container's memory limit does not count it. The container
+itself uses about 0.8 GB.
+
+## Performance
+
+On an i5-12600H, reranking the 300 candidates of one Hindsight recall takes
+27 s with Hindsight's built-in MiniLM reranker on CPU and about 45 s with
+hs-rerank-1 there. On the same chip's integrated GPU this server does it in
+1.3 to 1.5 s.
+
+The GPU graph is compiled with a dynamic input shape. Compiling one graph per
+fixed length is the usual way to feed an Intel GPU, but each such graph kept
+its own 240 MB copy of the weights, so fewer lengths meant more padding and
+more lengths meant more memory: five took 1.23 GB and 1.75 s per recall. One
+dynamic graph padded to multiples of 32 tokens took 0.7 GB and 1.5 s.
+
+[docs/performance.md](docs/performance.md) has the hardware, every
+measurement, and what was not tested.
 
 ## Other models
 
@@ -151,8 +171,8 @@ RERANKER_MODEL_DIR=$PWD/models .venv/bin/python -m reranker
 python scripts/bench.py http://localhost:8080 pairs.json
 ```
 
-The model tests run the GPU code path (one compiled graph per fixed shape) on
-OpenVINO's CPU device, so they need no GPU.
+The model tests run both GPU code paths (the dynamic graph, and one graph per
+fixed shape) on OpenVINO's CPU device, so they need no GPU.
 
 ## License
 

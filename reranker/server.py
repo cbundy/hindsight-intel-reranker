@@ -105,6 +105,7 @@ def make_handler(reranker: Reranker):
         "max_input_length": settings.max_tokens,
         "max_client_batch_size": settings.max_texts,
         "device": reranker.device,
+        "gpu_shapes": settings.gpu_shapes if reranker.device == "GPU" else None,
         "version": __version__,
     }
 

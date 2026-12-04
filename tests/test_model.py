@@ -16,17 +16,20 @@ DOCS = ["El usuario quiere tooltips en su app de presupuesto.", "El usuario corr
 CARD_SCORES = [0.9647, 0.0003]
 
 
-@pytest.fixture(scope="module", params=["cpu", "openvino"])
+@pytest.fixture(scope="module", params=["cpu", "gpu-path-dynamic", "gpu-path-static"])
 def reranker(request, tmp_path_factory):
     settings = Settings.from_env()
     settings.cache_dir = str(tmp_path_factory.mktemp("cache"))
     if request.param == "cpu":
         settings.device = "CPU"
     else:
-        # The GPU code path (one compiled graph per fixed shape) on OpenVINO's CPU device,
-        # so it is tested on machines without an Intel GPU. FP32: the CPU device has no FP16.
+        # The GPU code paths (the dynamic graph, and one graph per fixed shape) on OpenVINO's
+        # CPU device, so they are tested on machines without an Intel GPU. FP32: the CPU
+        # device has no FP16.
         settings.device, settings.openvino_device, settings.precision = "GPU", "CPU", "FP32"
+        settings.gpu_shapes = request.param.rsplit("-", 1)[1]
         settings.buckets, settings.batch_size = (64, 128), 4
+        settings.max_length = 128
     return Reranker(settings)
 
 

@@ -1,8 +1,16 @@
 """Model loading, batching and scoring.
 
-The model's ONNX file runs in the OpenVINO runtime, on an Intel GPU or on CPU. The GPU only gets a fixed set of input shapes
-(``batch_size`` rows, sequence length from ``buckets``), because OpenVINO compiles one
-graph per shape and compiling is slow; each shape is compiled once, at startup.
+The model's ONNX file runs in the OpenVINO runtime, on an Intel GPU or on CPU.
+
+On the GPU there are two ways to feed it, ``RERANKER_GPU_SHAPES``:
+
+``dynamic`` (default): one graph compiled for any batch up to ``batch_size`` rows and
+``max_tokens`` long. Passes are padded to the next multiple of ``length_step``, which
+keeps padding small and the number of distinct shapes the GPU ever sees bounded.
+
+``static``: one graph per sequence length in ``buckets``, each with its own copy of the
+weights. More GPU memory and more padding; kept for GPUs or drivers where the dynamic
+graph misbehaves.
 """
 
 from __future__ import annotations
@@ -35,8 +43,12 @@ class Settings:
     precision: str = "FP16"  # GPU inference precision: FP16 or FP32
     openvino_device: str = "GPU"  # OpenVINO device name, e.g. GPU.1 for a second GPU
     batch_size: int = 16
-    # Each bucket is one compiled GPU graph holding its own copy of the weights
-    # (about 240 MB of GPU memory for hs-rerank-1), so there are few of them.
+    gpu_shapes: str = "dynamic"  # dynamic or static, see the module docstring
+    length_step: int = 32  # dynamic: pad each pass to a multiple of this many tokens
+    max_length: int = 1024  # dynamic: token limit for a query and document together
+    # static: each bucket is one compiled GPU graph holding its own copy of the weights
+    # (about 240 MB of GPU memory for hs-rerank-1), so there are few of them. The
+    # largest is the token limit.
     buckets: tuple[int, ...] = (96, 160, 256, 512, 1024)
     cpu_threads: int = 0  # 0 = let OpenVINO decide
     batch_timeout: float = 10.0  # a GPU forward pass slower than this counts as a GPU fault; 0 disables
@@ -58,6 +70,9 @@ class Settings:
             precision=_env("PRECISION", d.precision).upper(),
             openvino_device=_env("OPENVINO_DEVICE", d.openvino_device),
             batch_size=int(_env("BATCH_SIZE", str(d.batch_size))),
+            gpu_shapes=_env("GPU_SHAPES", d.gpu_shapes).lower(),
+            length_step=int(_env("LENGTH_STEP", str(d.length_step))),
+            max_length=int(_env("MAX_TOKENS", str(d.max_length))),
             buckets=buckets,
             cpu_threads=int(_env("CPU_THREADS", str(d.cpu_threads))),
             batch_timeout=float(_env("BATCH_TIMEOUT", str(d.batch_timeout))),
@@ -71,13 +86,18 @@ class Settings:
             raise ValueError(f"RERANKER_PRECISION must be FP16 or FP32, not {s.precision!r}")
         if s.device not in ("AUTO", "GPU", "CPU"):
             raise ValueError(f"RERANKER_DEVICE must be AUTO, GPU or CPU, not {s.device!r}")
+        if s.gpu_shapes not in ("dynamic", "static"):
+            raise ValueError(f"RERANKER_GPU_SHAPES must be dynamic or static, not {s.gpu_shapes!r}")
         if s.batch_size < 1 or not s.buckets or s.buckets[0] < 8:
             raise ValueError("RERANKER_BATCH_SIZE must be >= 1 and every RERANKER_BUCKETS entry >= 8")
+        if s.length_step < 1 or s.max_length < 8:
+            raise ValueError("RERANKER_LENGTH_STEP must be >= 1 and RERANKER_MAX_TOKENS >= 8")
         return s
 
     @property
     def max_tokens(self) -> int:
-        return self.buckets[-1]
+        """Token limit for a query and document together."""
+        return self.buckets[-1] if self.gpu_shapes == "static" else self.max_length
 
 
 def fetch_model(model_id: str, revision: str, model_dir: str) -> Path:
@@ -97,13 +117,18 @@ def fetch_model(model_id: str, revision: str, model_dir: str) -> Path:
 
 
 def plan_batches(
-    lengths: list[int], batch_size: int, buckets: tuple[int, ...] | None
+    lengths: list[int],
+    batch_size: int,
+    buckets: tuple[int, ...] | None = None,
+    step: int = 0,
+    limit: int = 0,
 ) -> list[tuple[list[int], int, int]]:
     """Group pairs into forward passes, longest first, so similar lengths share a batch.
 
-    Returns ``(indices, sequence_length, rows)`` per pass. With ``buckets`` (GPU) the
-    sequence length is rounded up to a bucket and ``rows`` is always ``batch_size``;
-    without (CPU) each pass is exactly as wide and as tall as its pairs.
+    Returns ``(indices, sequence_length, rows)`` per pass. With ``buckets`` (static GPU
+    shapes) the length is rounded up to a bucket; with ``step`` (dynamic GPU shape) to a
+    multiple of it, at most ``limit``; in both ``rows`` is always ``batch_size``. With
+    neither (CPU) each pass is exactly as wide and as tall as its pairs.
     """
     order = sorted(range(len(lengths)), key=lambda i: lengths[i], reverse=True)
     plan = []
@@ -112,6 +137,8 @@ def plan_batches(
         longest = lengths[window[0]]
         if buckets:
             plan.append((window, next(b for b in buckets if b >= longest), batch_size))
+        elif step:
+            plan.append((window, min(limit, -(-longest // step) * step), batch_size))
         else:
             plan.append((window, longest, len(window)))
     return plan
@@ -154,7 +181,9 @@ class Reranker:
             self._core.set_property({"CACHE_DIR": settings.cache_dir})
         self._model = self._core.read_model(str(root / "onnx/model.onnx"))
         self._inputs = [i.get_any_name() for i in self._model.inputs]
-        self._compiled: dict = {}  # (rows, seq) on the GPU, None for the one dynamic CPU graph
+        # Keys: (rows, seq) for a static GPU shape, "dynamic" for the dynamic GPU graph,
+        # None for the CPU graph.
+        self._compiled: dict = {}
         log.info("openvino %s; devices %s", ov.__version__, self._core.available_devices)
 
         self.device = "CPU"
@@ -172,13 +201,31 @@ class Reranker:
                 self.device = "CPU"
         if self.device == "CPU":
             self._graph(None)
-        log.info("ready: model %s@%s on %s", settings.model_id, settings.model_revision[:12], self.device)
+        mode = f" ({settings.gpu_shapes} shapes)" if self.device == "GPU" else ""
+        if self.device == "GPU" and settings.gpu_shapes == "dynamic":
+            self._model = None  # compiled once; the source graph is about 100 MB of RAM
+        log.info("ready: model %s@%s on %s%s", settings.model_id, settings.model_revision[:12], self.device, mode)
 
-    def _graph(self, shape: tuple[int, int] | None):
-        """The compiled graph and its infer request for one input shape, compiled on first use."""
+    def _graph(self, shape):
+        """The compiled graph and its infer request for one key of ``_compiled``, compiled on first use."""
         if shape not in self._compiled:
+            import openvino as ov
+
             started = time.perf_counter()
-            if shape is None:
+            gpu_config = {
+                "PERFORMANCE_HINT": "LATENCY",
+                "INFERENCE_PRECISION_HINT": {"FP16": "f16", "FP32": "f32"}[self.settings.precision],
+            }
+            if shape == "dynamic":
+                # Bounded dimensions: measurably faster on the GPU than fully open ones.
+                model = self._model.clone()
+                bounds = ov.PartialShape(
+                    [ov.Dimension(1, self.settings.batch_size), ov.Dimension(1, self.settings.max_tokens)]
+                )
+                model.reshape({name: bounds for name in self._inputs})
+                compiled = self._core.compile_model(model, self.settings.openvino_device, gpu_config)
+                log.info("compiled the dynamic GPU graph in %.1fs", time.perf_counter() - started)
+            elif shape is None:
                 config = {"PERFORMANCE_HINT": "LATENCY"}
                 if self.settings.cpu_threads:
                     config["INFERENCE_NUM_THREADS"] = self.settings.cpu_threads
@@ -186,25 +233,32 @@ class Reranker:
             else:
                 model = self._model.clone()
                 model.reshape({name: list(shape) for name in self._inputs})
-                config = {
-                    "PERFORMANCE_HINT": "LATENCY",
-                    "INFERENCE_PRECISION_HINT": {"FP16": "f16", "FP32": "f32"}[self.settings.precision],
-                }
-                compiled = self._core.compile_model(model, self.settings.openvino_device, config)
+                compiled = self._core.compile_model(model, self.settings.openvino_device, gpu_config)
                 log.info("compiled GPU shape %s in %.1fs", shape, time.perf_counter() - started)
             self._compiled[shape] = (compiled, compiled.create_infer_request())
         return self._compiled[shape]
 
     def _warm_up(self) -> None:
-        """Compile every GPU shape now, one after another, instead of during a request."""
-        for seq in self.settings.buckets:
+        """Compile for the GPU now, one graph after another, instead of during a request."""
+        s = self.settings
+        if s.gpu_shapes == "dynamic":
+            lengths = sorted({min(s.max_tokens, s.length_step), s.max_tokens})  # shortest and longest pass
+        else:
+            lengths = list(s.buckets)
+        for seq in lengths:
             ones = np.ones((self.settings.batch_size, seq), dtype=np.int64)
             out = self._run(ones, ones)
             if not np.all(np.isfinite(out)):
                 raise RuntimeError(f"model returned non-finite scores for shape {ones.shape}")
 
     def _run(self, ids: np.ndarray, mask: np.ndarray) -> np.ndarray:
-        compiled, request = self._graph(ids.shape if self.device == "GPU" else None)
+        if self.device != "GPU":
+            key = None
+        elif self.settings.gpu_shapes == "dynamic":
+            key = "dynamic"
+        else:
+            key = ids.shape
+        compiled, request = self._graph(key)
         feed = {"input_ids": ids, "attention_mask": mask}
         if "token_type_ids" in self._inputs:
             feed["token_type_ids"] = np.zeros_like(ids)
@@ -230,11 +284,17 @@ class Reranker:
         started = time.perf_counter()
         encodings = self._tokenizer.encode_batch([(query, text) for text in texts])
         lengths = [len(e.ids) for e in encodings]
-        buckets = self.settings.buckets if self.device == "GPU" else None
+        s = self.settings
+        if self.device != "GPU":
+            shaping = {}
+        elif s.gpu_shapes == "dynamic":
+            shaping = {"step": s.length_step, "limit": s.max_tokens}
+        else:
+            shaping = {"buckets": s.buckets}
         scores = [0.0] * len(texts)
         try:
             with self._lock:
-                for window, seq, rows in plan_batches(lengths, self.settings.batch_size, buckets):
+                for window, seq, rows in plan_batches(lengths, s.batch_size, **shaping):
                     ids = np.zeros((rows, seq), dtype=np.int64)
                     mask = np.zeros((rows, seq), dtype=np.int64)
                     for row, i in enumerate(window):
